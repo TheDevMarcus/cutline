@@ -1,0 +1,533 @@
+'use strict';
+
+/* ═══════════════════════ constants ═══════════════════════ */
+
+const MAX_EDGE      = 2000;   // normalize everything to this, Cricut needs no more
+const CRICUT_PATHS  = 5000;   // hard upload limit in Design Space
+const MIN_FEATURE_IN = 0.035; // slivers below this are unweedable in vinyl
+
+/* ═══════════════════════ elements ════════════════════════ */
+
+const $ = (id) => document.getElementById(id);
+const el = {
+  drop: $('drop'), browse: $('browse'),
+  work: $('work'), workImg: $('workImg'), workLabel: $('workLabel'),
+  result: $('result'), view: $('view'), checker: $('checker'),
+  svgHost: $('svgHost'), pngHost: $('pngHost'), meta: $('meta'),
+  dock: $('dock'), readout: $('readout'),
+  optWidth: $('optWidth'), optDetail: $('optDetail'), optTol: $('optTol'),
+  widthIn: $('widthIn'), colorsIn: $('colorsIn'), tolIn: $('tolIn'), tolVal: $('tolVal'),
+  again: $('again'), bgBtn: $('bgBtn'), saveBtn: $('saveBtn'), saveLabel: $('saveLabel'),
+  toast: $('toast'), toastMsg: $('toastMsg'), updatePill: $('updatePill')
+};
+
+/* ═══════════════════════ state ═══════════════════════════ */
+
+const S = {
+  name: 'image',
+  canvas: null,     // normalized source, never mutated
+  mode: 'svg',      // 'svg' | 'png'
+  svg: '',          // sanitized svg text
+  pngBlob: null,
+  busy: false
+};
+
+/* ═══════════════════════ helpers ═════════════════════════ */
+
+let toastTimer;
+function toast(msg, bad) {
+  clearTimeout(toastTimer);
+  el.toastMsg.textContent = msg;
+  el.toast.classList.toggle('bad', !!bad);
+  el.toast.hidden = false;
+  requestAnimationFrame(() => el.toast.classList.add('on'));
+  toastTimer = setTimeout(() => {
+    el.toast.classList.remove('on');
+    setTimeout(() => { el.toast.hidden = true; }, 320);
+  }, bad ? 4200 : 2300);
+}
+
+function show(panel) {
+  for (const p of ['drop', 'work', 'result']) el[p].hidden = (p !== panel);
+}
+
+const stem = (n) => n.replace(/\.[^.]+$/, '') || 'image';
+
+// 4 not 4.00, 2.97 not 2.9714
+const fmtIn = (v) => (Math.round(v * 100) / 100).toString();
+
+/* ═══════════════════ load + normalize ════════════════════ */
+
+async function loadBitmap(src) {
+  const bmp = await createImageBitmap(src);
+  const scale = Math.min(1, MAX_EDGE / Math.max(bmp.width, bmp.height));
+  const w = Math.max(1, Math.round(bmp.width * scale));
+  const h = Math.max(1, Math.round(bmp.height * scale));
+
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(bmp, 0, 0, w, h);
+  bmp.close();
+  return c;
+}
+
+const canvasToBlob = (c, type = 'image/png') =>
+  new Promise((res, rej) => c.toBlob((b) => (b ? res(b) : rej(new Error('encode failed'))), type));
+
+/* ═══════════════════ Cricut sanitizer ════════════════════ */
+/* vtracer gives correct geometry but not a Cricut-shaped file.
+   This is the part that decides whether Design Space accepts it. */
+
+function sanitize(rawSvg, widthInches) {
+  const doc = new DOMParser().parseFromString(rawSvg, 'image/svg+xml');
+  const root = doc.documentElement;
+  if (root.nodeName === 'parsererror') throw new Error('tracer returned invalid SVG');
+
+  const srcW = parseFloat(root.getAttribute('width'))  || S.canvas.width;
+  const srcH = parseFloat(root.getAttribute('height')) || S.canvas.height;
+
+  // Design Space chokes on these outright.
+  for (const bad of ['text', 'image', 'clipPath', 'mask', 'pattern', 'style', 'filter', 'use'])
+    doc.querySelectorAll(bad).forEach((n) => n.remove());
+
+  let paths = [...doc.querySelectorAll('path')];
+
+  // A stroke with no fill makes Design Space render the whole shape black.
+  for (const p of paths) {
+    p.removeAttribute('stroke');
+    p.removeAttribute('stroke-width');
+    p.removeAttribute('style');
+    p.removeAttribute('opacity');
+    if (!p.getAttribute('fill')) p.setAttribute('fill', '#000000');
+  }
+
+  // Measure offscreen so we can judge area and find the background slab.
+  const probe = doc.documentElement.cloneNode(true);
+  const holder = document.createElement('div');
+  holder.setAttribute('aria-hidden', 'true');
+  holder.style.cssText = 'position:fixed;left:-99999px;top:0;width:0;height:0;overflow:hidden';
+  holder.appendChild(probe);
+  document.body.appendChild(holder);
+
+  const probePaths = [...probe.querySelectorAll('path')];
+  const boxes = probePaths.map((p) => { try { return p.getBBox(); } catch { return null; } });
+
+  const canvasArea = srcW * srcH;
+  const pxPerIn = srcW / Math.max(0.25, widthInches);
+  const minPx = MIN_FEATURE_IN * pxPerIn;
+
+  const lum = (hex) => {
+    const m = /^#?([0-9a-f]{6})$/i.exec(hex || '');
+    if (!m) return 0;
+    const v = parseInt(m[1], 16);
+    return (0.2126 * ((v >> 16) & 255) + 0.7152 * ((v >> 8) & 255) + 0.0722 * (v & 255)) / 255;
+  };
+
+  let droppedBg = 0, droppedTiny = 0;
+  const keep = [];
+
+  probePaths.forEach((p, i) => {
+    const box = boxes[i];
+    const fill = p.getAttribute('fill');
+
+    // The traced background slab: near-white and covering nearly everything.
+    if (box && probePaths.length > 1 &&
+        lum(fill) > 0.93 &&
+        (box.width * box.height) / canvasArea > 0.88) {
+      droppedBg++;
+      return;
+    }
+
+    // Unweedable slivers.
+    if (box && probePaths.length > 1 && Math.max(box.width, box.height) < minPx) {
+      droppedTiny++;
+      return;
+    }
+
+    keep.push({ d: p.getAttribute('d'), fill: fill || '#000000' });
+  });
+
+  holder.remove();
+
+  if (!keep.length) throw new Error('nothing left to cut — try fewer colors');
+
+  // One <g> per colour. Design Space turns each group into a layer,
+  // which is the paid "Convert to Layers" feature, for free.
+  const byColor = new Map();
+  for (const k of keep) {
+    if (!byColor.has(k.fill)) byColor.set(k.fill, []);
+    byColor.get(k.fill).push(k.d);
+  }
+
+  const inW = Math.max(0.25, widthInches);
+  const inH = +(inW * (srcH / srcW)).toFixed(4);
+
+  let out = '<?xml version="1.0" encoding="UTF-8"?>\n';
+  out += `<svg xmlns="http://www.w3.org/2000/svg" version="1.1"`;
+  out += ` width="${inW}in" height="${inH}in" viewBox="0 0 ${srcW} ${srcH}">\n`;
+  let li = 0;
+  for (const [fill, ds] of byColor) {
+    out += `<g id="layer${++li}" fill="${fill}">`;
+    for (const d of ds) out += `<path fill="${fill}" d="${d}"/>`;
+    out += '</g>\n';
+  }
+  out += '</svg>\n';
+
+  return {
+    svg: out,
+    paths: keep.length,
+    colors: byColor.size,
+    droppedBg, droppedTiny,
+    inW, inH,
+    overLimit: keep.length > CRICUT_PATHS
+  };
+}
+
+/* ═════════════════════ background removal ════════════════ */
+/* Border-seeded flood fill with feathered, de-fringed edges.
+   Built for clipart / logos / graphics on a solid-ish background. */
+
+function removeBackground(srcCanvas, tol) {
+  const w = srcCanvas.width, h = srcCanvas.height;
+  const ctx = srcCanvas.getContext('2d', { willReadFrequently: true });
+  const img = ctx.getImageData(0, 0, w, h);
+  const px = img.data;
+
+  // Dominant border colour, quantized so noise doesn't split the vote.
+  const votes = new Map();
+  const vote = (x, y) => {
+    const i = (y * w + x) * 4;
+    if (px[i + 3] < 8) return;
+    const k = ((px[i] >> 4) << 8) | ((px[i + 1] >> 4) << 4) | (px[i + 2] >> 4);
+    votes.set(k, (votes.get(k) || 0) + 1);
+  };
+  for (let x = 0; x < w; x++) { vote(x, 0); vote(x, h - 1); }
+  for (let y = 0; y < h; y++) { vote(0, y); vote(w - 1, y); }
+
+  let best = -1, bestN = -1;
+  for (const [k, n] of votes) if (n > bestN) { bestN = n; best = k; }
+  if (best < 0) return { canvas: srcCanvas, removed: 0 };
+
+  // Average the real pixels in the winning bucket for an exact reference.
+  let br = 0, bg = 0, bb = 0, bn = 0;
+  const inBucket = (i) =>
+    (((px[i] >> 4) << 8) | ((px[i + 1] >> 4) << 4) | (px[i + 2] >> 4)) === best;
+  const tally = (x, y) => {
+    const i = (y * w + x) * 4;
+    if (px[i + 3] >= 8 && inBucket(i)) { br += px[i]; bg += px[i + 1]; bb += px[i + 2]; bn++; }
+  };
+  for (let x = 0; x < w; x++) { tally(x, 0); tally(x, h - 1); }
+  for (let y = 0; y < h; y++) { tally(0, y); tally(w - 1, y); }
+  br = br / bn; bg = bg / bn; bb = bb / bn;
+
+  const hard = tol;            // inside this -> background
+  const soft = tol * 1.9;      // between -> partial alpha
+  const dist = (i) => Math.hypot(px[i] - br, px[i + 1] - bg, px[i + 2] - bb);
+
+  // Flood fill inward from every border pixel that matches.
+  const state = new Uint8Array(w * h); // 0 untouched, 1 queued/out, 2 edge
+  const stack = new Int32Array(w * h);
+  let sp = 0;
+
+  const seed = (p) => {
+    if (state[p]) return;
+    const i = p * 4;
+    if (px[i + 3] < 8 || dist(i) <= soft) { state[p] = 1; stack[sp++] = p; }
+  };
+  for (let x = 0; x < w; x++) { seed(x); seed((h - 1) * w + x); }
+  for (let y = 0; y < h; y++) { seed(y * w); seed(y * w + w - 1); }
+
+  let removed = 0;
+  while (sp > 0) {
+    const p = stack[--sp];
+    const i = p * 4;
+    const d = dist(i);
+
+    if (px[i + 3] < 8 || d <= hard) {
+      px[i + 3] = 0;                     // fully background
+      removed++;
+    } else {
+      // Feather: partial transparency across the antialiased rim.
+      const a = Math.min(1, Math.max(0, (d - hard) / (soft - hard)));
+      const na = Math.round(a * 255);
+      if (na < px[i + 3]) {
+        // De-fringe: unmix the background out of the kept colour so there's
+        // no pale halo around the shape once it's on a different material.
+        if (a > 0.03) {
+          px[i]     = Math.min(255, Math.max(0, (px[i]     - (1 - a) * br) / a));
+          px[i + 1] = Math.min(255, Math.max(0, (px[i + 1] - (1 - a) * bg) / a));
+          px[i + 2] = Math.min(255, Math.max(0, (px[i + 2] - (1 - a) * bb) / a));
+        }
+        px[i + 3] = na;
+      }
+      state[p] = 2;
+      if (a > 0.55) continue;            // solid enough to stop spreading
+    }
+
+    const x = p % w, y = (p - x) / w;
+    if (x > 0)     seed(p - 1);
+    if (x < w - 1) seed(p + 1);
+    if (y > 0)     seed(p - w);
+    if (y < h - 1) seed(p + w);
+  }
+
+  const out = document.createElement('canvas');
+  out.width = w; out.height = h;
+  out.getContext('2d').putImageData(img, 0, 0);
+  return { canvas: out, removed };
+}
+
+/* ═══════════════════════ pipeline ════════════════════════ */
+
+async function convert(source, name) {
+  S.name = stem(name || 'image');
+  S.mode = 'svg';
+  S.pngBlob = null;
+
+  el.workLabel.textContent = 'Reading edges';
+  show('work');
+  el.dock.hidden = true;
+  el.readout.classList.remove('on');
+
+  try {
+    S.canvas = await loadBitmap(source);
+  } catch {
+    show('drop');
+    return toast("Couldn't read that image", true);
+  }
+
+  el.workImg.src = S.canvas.toDataURL('image/png');
+  el.readout.textContent = `${S.name}  ${S.canvas.width}x${S.canvas.height}`;
+  el.readout.classList.add('on');
+
+  await trace();
+}
+
+async function trace() {
+  const colors = Math.max(1, Math.min(12, +el.colorsIn.value || 4));
+  const widthIn = Math.max(0.25, Math.min(23, +el.widthIn.value || 4));
+
+  el.workLabel.textContent = colors === 1 ? 'Tracing outline' : 'Separating colors';
+  show('work');
+
+  const blob = await canvasToBlob(S.canvas);
+  const bytes = await blob.arrayBuffer();
+
+  const opts = colors === 1
+    ? { clustering: 'bw', adaptive: true, mode: 'spline', filterSpeckle: 6, simplify: 1.1, pathPrecision: 2 }
+    : { maxColors: colors, mode: 'spline', filterSpeckle: 6, simplify: 1.1, pathPrecision: 2, optimize: 2 };
+
+  let raw;
+  try {
+    raw = await window.cutline.trace(bytes, opts);
+  } catch (err) {
+    show('drop');
+    return toast(`Trace failed: ${err.message}`, true);
+  }
+
+  let res;
+  try {
+    res = sanitize(raw, widthIn);
+  } catch (err) {
+    show('drop');
+    return toast(err.message, true);
+  }
+
+  S.svg = res.svg;
+  S.mode = 'svg';
+  paintSvg(res);
+}
+
+/* ═══════════════════════ painting ════════════════════════ */
+
+function paintSvg(res) {
+  el.checker.classList.remove('on');
+  el.pngHost.hidden = true;
+  el.svgHost.hidden = false;
+  el.svgHost.classList.remove('draw');
+  el.svgHost.innerHTML = res.svg.replace(/<\?xml[^>]*\?>\s*/, '');
+
+  // Signature moment: each path draws its own outline, then the fill arrives.
+  const paths = el.svgHost.querySelectorAll('path');
+  if (paths.length <= 900) {
+    paths.forEach((p, i) => {
+      let len = 0;
+      try { len = p.getTotalLength(); } catch { len = 0; }
+      if (!len) return;
+      p.style.setProperty('--len', len);
+      p.style.strokeDasharray = `${len} ${len}`;
+      p.style.animationDelay = `${Math.min(i * 22, 420)}ms`;
+    });
+    void el.svgHost.offsetWidth;
+    el.svgHost.classList.add('draw');
+  }
+
+  const bits = [
+    `<b>${res.paths}</b> paths`,
+    `<b>${res.colors}</b> ${res.colors === 1 ? 'layer' : 'layers'}`,
+    `<b>${fmtIn(res.inW)}&times;${fmtIn(res.inH)}</b> in`
+  ];
+  if (res.droppedBg)   bits.push('background removed');
+  if (res.droppedTiny) bits.push(`<b>${res.droppedTiny}</b> slivers dropped`);
+  if (res.overLimit)   bits.push(`<span class="warn">over Cricut's ${CRICUT_PATHS}-path limit &mdash; use fewer colors</span>`);
+  el.meta.innerHTML = bits.join('<span class="sep">/</span>');
+
+  el.saveLabel.textContent = 'Save SVG';
+  el.bgBtn.textContent = 'Remove background';
+  el.optDetail.hidden = false;
+  el.optWidth.hidden = false;
+  el.optTol.hidden = true;
+
+  show('result');
+  el.dock.hidden = false;
+}
+
+async function paintPng() {
+  const tol = +el.tolIn.value || 32;
+  el.workLabel.textContent = 'Separating subject';
+  show('work');
+  el.dock.hidden = true;
+
+  await new Promise((r) => setTimeout(r, 60)); // let the frame paint
+
+  let out;
+  try {
+    out = removeBackground(S.canvas, tol);
+  } catch (err) {
+    paintSvg(sanitize(S.svg, +el.widthIn.value || 4));
+    return toast(`Background removal failed: ${err.message}`, true);
+  }
+
+  S.pngBlob = await canvasToBlob(out.canvas);
+  S.mode = 'png';
+
+  el.svgHost.classList.remove('draw');
+  el.svgHost.hidden = true;
+  el.pngHost.hidden = false;
+  if (el.pngHost.src.startsWith('blob:')) URL.revokeObjectURL(el.pngHost.src);
+  el.pngHost.src = URL.createObjectURL(S.pngBlob);
+  el.checker.classList.add('on');
+
+  const pct = Math.round((out.removed / (out.canvas.width * out.canvas.height)) * 100);
+  el.meta.innerHTML = [
+    `<b>${out.canvas.width}&times;${out.canvas.height}</b> px`,
+    `<b>${pct}%</b> cleared`,
+    'transparent PNG'
+  ].join('<span class="sep">/</span>');
+
+  el.saveLabel.textContent = 'Save PNG';
+  el.bgBtn.textContent = 'Back to SVG';
+  el.optDetail.hidden = true;
+  el.optWidth.hidden = true;
+  el.optTol.hidden = false;
+
+  show('result');
+  el.dock.hidden = false;
+}
+
+/* ═══════════════════════ actions ═════════════════════════ */
+
+async function save() {
+  if (S.busy) return;
+  S.busy = true;
+  el.saveBtn.classList.add('busy');
+  el.saveBtn.disabled = true;
+
+  try {
+    const r = S.mode === 'svg'
+      ? await window.cutline.save(`${S.name}-cutline.svg`, 'svg', S.svg)
+      : await window.cutline.save(`${S.name}-cutout.png`, 'png', await S.pngBlob.arrayBuffer());
+
+    if (r.saved) toast(`Saved ${r.filePath.split('/').pop().split('\\').pop()}`);
+  } catch (err) {
+    toast(`Save failed: ${err.message}`, true);
+  } finally {
+    S.busy = false;
+    el.saveBtn.classList.remove('busy');
+    el.saveBtn.disabled = false;
+  }
+}
+
+function reset() {
+  S.canvas = null; S.svg = ''; S.pngBlob = null; S.mode = 'svg';
+  if (el.pngHost.src.startsWith('blob:')) URL.revokeObjectURL(el.pngHost.src);
+  el.pngHost.removeAttribute('src');
+  el.svgHost.innerHTML = '';
+  el.readout.classList.remove('on');
+  el.dock.hidden = true;
+  el.drop.dataset.state = 'idle';
+  show('drop');
+}
+
+/* ═══════════════════════ wiring ══════════════════════════ */
+
+el.browse.addEventListener('click', async () => {
+  const picked = await window.cutline.pickImage();
+  if (picked) convert(new Blob([picked.bytes]), picked.name);
+});
+
+el.again.addEventListener('click', reset);
+
+el.bgBtn.addEventListener('click', () => {
+  if (S.mode === 'svg') paintPng();
+  else trace();
+});
+
+el.saveBtn.addEventListener('click', save);
+
+el.tolIn.addEventListener('input', () => { el.tolVal.textContent = el.tolIn.value; });
+el.tolIn.addEventListener('change', () => { if (S.mode === 'png') paintPng(); });
+
+let reTrace;
+for (const input of [el.colorsIn, el.widthIn]) {
+  input.addEventListener('change', () => {
+    if (!S.canvas || S.mode !== 'svg') return;
+    clearTimeout(reTrace);
+    reTrace = setTimeout(trace, 120);
+  });
+}
+
+/* drag + drop */
+let depth = 0;
+window.addEventListener('dragenter', (e) => {
+  e.preventDefault();
+  if (++depth === 1 && !el.drop.hidden) el.drop.dataset.state = 'over';
+});
+window.addEventListener('dragover', (e) => { e.preventDefault(); });
+window.addEventListener('dragleave', (e) => {
+  e.preventDefault();
+  if (--depth <= 0) { depth = 0; el.drop.dataset.state = 'idle'; }
+});
+window.addEventListener('drop', (e) => {
+  e.preventDefault();
+  depth = 0;
+  el.drop.dataset.state = 'idle';
+  const f = [...(e.dataTransfer?.files || [])].find((x) => x.type.startsWith('image/'));
+  if (f) convert(f, f.name);
+  else toast('That file is not an image', true);
+});
+
+/* paste straight from the clipboard */
+window.addEventListener('paste', (e) => {
+  const item = [...(e.clipboardData?.items || [])].find((x) => x.type.startsWith('image/'));
+  if (!item) return;
+  const f = item.getAsFile();
+  if (f) convert(f, f.name || 'pasted.png');
+});
+
+/* keyboard */
+window.addEventListener('keydown', (e) => {
+  const mod = e.ctrlKey || e.metaKey;
+  if (mod && e.key === 's' && !el.dock.hidden) { e.preventDefault(); save(); }
+  if (mod && e.key === 'o') { e.preventDefault(); el.browse.click(); }
+  if (e.key === 'Escape' && !el.dock.hidden) reset();
+});
+
+/* an update finished downloading in the background */
+window.cutline.onUpdateReady((version) => {
+  el.updatePill.textContent = `Update ${version} ready \u00b7 Restart`;
+  el.updatePill.hidden = false;
+});
+el.updatePill.addEventListener('click', () => window.cutline.installUpdate());
