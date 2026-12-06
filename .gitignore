@@ -2,4 +2,7 @@ node_modules/
 dist/
 smoke.log
 shots.log
+build.log
+upd.log
+dev-app-update.yml
 test/shots/
