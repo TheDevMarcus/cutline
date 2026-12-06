@@ -114,6 +114,69 @@ function flatness(canvas) {
   return total ? uniform / total : 1;
 }
 
+/* Is this essentially two-tone monochrome art — text, line art, a silhouette?
+   Those trace far better in binary mode, which thresholds cleanly, than by
+   colour clustering, which turns antialiased letter edges into mush.
+
+   Two tests, both required. Luminance alone is not enough: two different hues
+   can share a luminance and look like one peak. Saturation alone is not enough
+   either: a greyscale photograph is monochrome but not two-tone. Requiring both
+   keeps this to the case binary mode actually wins — and a coloured two-colour
+   logo still traces fine as colour, so there is no cost to being conservative. */
+function isTwoTone(canvas) {
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const { width: w, height: h } = canvas;
+  const d = ctx.getImageData(0, 0, w, h).data;
+
+  const BINS = 32;
+  const hist = new Float64Array(BINS);
+  const stride = Math.max(1, Math.round(Math.max(w, h) / 500)) * 4;
+  let n = 0, satSum = 0;
+
+  for (let i = 0; i < d.length; i += stride) {
+    const r = d[i], g = d[i + 1], b = d[i + 2];
+    const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+    satSum += mx ? (mx - mn) / mx : 0;
+    hist[Math.min(BINS - 1, Math.floor(((0.2126 * r + 0.7152 * g + 0.0722 * b) / 255) * BINS))]++;
+    n++;
+  }
+  if (!n) return false;
+
+  // Colourful art is never a binary-mode candidate.
+  if (satSum / n > 0.12) return false;
+
+  let p1 = 0;
+  for (let i = 1; i < BINS; i++) if (hist[i] > hist[p1]) p1 = i;
+  let p2 = -1;
+  for (let i = 0; i < BINS; i++) {
+    if (Math.abs(i - p1) < 4) continue;
+    if (p2 < 0 || hist[i] > hist[p2]) p2 = i;
+  }
+  if (p2 < 0) return false;
+
+  let covered = 0;
+  for (let i = 0; i < BINS; i++) {
+    if (Math.abs(i - p1) <= 2 || Math.abs(i - p2) <= 2) covered += hist[i];
+  }
+  return covered / n >= 0.9;
+}
+
+/* vtracer's binary mode calls dark pixels the subject. On light-on-dark art
+   that is backwards, so flip it first. */
+function invert(src) {
+  const c = document.createElement('canvas');
+  c.width = src.width; c.height = src.height;
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(src, 0, 0);
+  const img = ctx.getImageData(0, 0, c.width, c.height);
+  const d = img.data;
+  for (let i = 0; i < d.length; i += 4) {
+    d[i] = 255 - d[i]; d[i + 1] = 255 - d[i + 1]; d[i + 2] = 255 - d[i + 2];
+  }
+  ctx.putImageData(img, 0, 0);
+  return c;
+}
+
 /* The actual backdrop colour, read from the edges of the image. Used to spot
    the traced background slab whatever colour it is — white, black or coloured. */
 function edgeColor(canvas) {
@@ -138,7 +201,7 @@ const canvasToBlob = (c, type = 'image/png') =>
 /* vtracer gives correct geometry but not a Cricut-shaped file.
    This is the part that decides whether Design Space accepts it. */
 
-function sanitize(rawSvg, widthInches) {
+function sanitize(rawSvg, widthInches, binary) {
   const doc = new DOMParser().parseFromString(rawSvg, 'image/svg+xml');
   const root = doc.documentElement;
   if (root.nodeName === 'parsererror') throw new Error('tracer returned invalid SVG');
@@ -200,7 +263,9 @@ function sanitize(rawSvg, widthInches) {
     // Anything in the backdrop colour is background — the big slab and the
     // antialiasing fragments around the artwork alike. Dropping only the slab
     // leaves confetti in a second layer.
-    if (probePaths.length > 1 && nearBg(fill)) {
+    // In binary mode every shape shares one fill, so colour says nothing about
+    // what is background — dropping by colour would delete the whole drawing.
+    if (!binary && probePaths.length > 1 && nearBg(fill)) {
       droppedBg++;
       return;
     }
@@ -363,6 +428,10 @@ async function convert(source, name) {
     return toast("Couldn't read that image", true);
   }
 
+  // Two-tone art (text, line art, silhouettes) traces far better in binary
+  // mode. Set the control rather than overriding it, so it can be changed.
+  if (isTwoTone(S.canvas)) el.colorsIn.value = 1;
+
   el.workImg.src = S.canvas.toDataURL('image/png');
   el.readout.textContent = `${S.name}  ${S.canvas.width}x${S.canvas.height}`;
   el.readout.classList.add('on');
@@ -377,7 +446,16 @@ async function trace() {
   el.workLabel.textContent = colors === 1 ? 'Tracing outline' : 'Separating colors';
   show('work');
 
-  const tc = traceCanvas(S.canvas);
+  let tc = traceCanvas(S.canvas);
+
+  // Binary mode needs dark-subject-on-light; flip light-on-dark art first.
+  const binary = colors === 1;
+  if (binary) {
+    const e = edgeColor(S.canvas);
+    const bgLum = (0.2126 * e[0] + 0.7152 * e[1] + 0.0722 * e[2]) / 255;
+    if (bgLum < 0.5) tc = invert(tc);
+  }
+
   const blob = await canvasToBlob(tc);
   const bytes = await blob.arrayBuffer();
 
@@ -403,7 +481,7 @@ async function trace() {
 
   let res;
   try {
-    res = sanitize(raw, widthIn);
+    res = sanitize(raw, widthIn, binary);
   } catch (err) {
     show('drop');
     return toast(err.message, true);

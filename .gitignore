@@ -1,12 +1,8 @@
 node_modules/
 dist/
-smoke.log
-shots.log
-build.log
-upd.log
-trial.log
-sweep.log
+*.log
 dev-app-update.yml
 test/shots/
 test/trial/
+test/exp/
 test/input/

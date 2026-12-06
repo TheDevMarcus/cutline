@@ -41,7 +41,7 @@ module.exports = async function trial(srcDir) {
     })()
   `);
 
-  for (const colors of [2, 4, 6]) {
+  for (const colors of [1, 2, 4]) {
     await run(`document.getElementById('colorsIn').value = ${colors}`);
     await run(`window.__blob.then(b => convert(b, 'images.jpg'))`);
     for (let i = 0; i < 60; i++) { if (await run('S.svg.length>0')) break; await wait(200); }
