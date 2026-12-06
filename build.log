@@ -1,0 +1,19 @@
+### node=v24.21.0 wine=/home/deck/.local/bin/wine token=40 chars
+  • electron-builder  version=26.18.0 os=7.2.7-valve2-2-neptune-72-g31504582a073
+  • loaded configuration  file=package.json ("build" field)
+  • executing @electron/rebuild  electronVersion=39.8.10 arch=x64 buildFromSource=false workspaceRoot=/home/deck/Projects/cutline projectDir=./ appDir=./
+  • installing native dependencies  arch=x64
+  • completed installing native dependencies
+  • packaging       platform=win32 arch=x64 electron=39.8.10 appOutDir=dist/win-unpacked
+  • downloaded      label=electron progress=100%
+  • downloaded electron zip extracted successfully  output=/home/deck/Projects/cutline/dist/win-unpacked
+  • searching for node modules  pm=npm searchDir=/home/deck/Projects/cutline
+  • updating asar integrity executable resource  executablePath=dist/win-unpacked/Cutline.exe
+  • default Electron icon is used  reason=application icon is not set
+  • no code signing certificate configured, signing is skipped  path=dist/win-unpacked/Cutline.exe
+  • building        target=nsis file=dist/Cutline Setup 0.1.0.exe archs=x64 oneClick=false perMachine=false
+  • no code signing certificate configured, signing is skipped  path=/tmp/t-xOrNrT/elevate-staging-1/resources/elevate.exe
+  • no code signing certificate configured, signing is skipped  path=dist/Cutline Setup 0.1.0.__uninstaller.exe
+  • no code signing certificate configured, signing is skipped  path=dist/Cutline Setup 0.1.0.exe
+  • building block map  blockMapFile=dist/Cutline Setup 0.1.0.exe.blockmap
+### exit=0

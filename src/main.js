@@ -65,6 +65,10 @@ function createWindow() {
 
 app.whenReady().then(() => {
   startTracer();
+  if (process.env.CUTLINE_ICON) {
+    require('../test/icon')(__dirname).then((code) => app.exit(code));
+    return;
+  }
   if (process.env.CUTLINE_SHOTS) {
     require('../test/shots')(__dirname).then((code) => app.exit(code));
     return;
