@@ -4,5 +4,9 @@ smoke.log
 shots.log
 build.log
 upd.log
+trial.log
+sweep.log
 dev-app-update.yml
 test/shots/
+test/trial/
+test/input/

@@ -65,6 +65,14 @@ function createWindow() {
 
 app.whenReady().then(() => {
   startTracer();
+  if (process.env.CUTLINE_SWEEP) {
+    require('../test/sweep')(__dirname).then((code) => app.exit(code));
+    return;
+  }
+  if (process.env.CUTLINE_TRIAL_FILE) {
+    require('../test/trial')(__dirname).then((code) => app.exit(code));
+    return;
+  }
   if (process.env.CUTLINE_UPDCHECK) {
     require('../test/update-check')().then((code) => app.exit(code));
     return;

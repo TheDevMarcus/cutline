@@ -3,6 +3,8 @@
 /* ═══════════════════════ constants ═══════════════════════ */
 
 const MAX_EDGE      = 2000;   // normalize everything to this, Cricut needs no more
+const TRACE_EDGE    = 1500;   // trace at least this big: small text is unreadable otherwise
+const MAX_UPSCALE   = 4;      // past this we're inventing detail that isn't there
 const CRICUT_PATHS  = 5000;   // hard upload limit in Design Space
 const MIN_FEATURE_IN = 0.035; // slivers below this are unweedable in vinyl
 
@@ -73,6 +75,62 @@ async function loadBitmap(src) {
   return c;
 }
 
+/* Small images (phone screenshots, saved JPEGs) have too few pixels for the
+   tracer to resolve letterforms. Upscale for tracing only — the PNG path keeps
+   the true resolution. */
+function traceCanvas(src) {
+  const longest = Math.max(src.width, src.height);
+  if (longest >= TRACE_EDGE) return src;
+
+  const k = Math.min(MAX_UPSCALE, TRACE_EDGE / longest);
+  const c = document.createElement('canvas');
+  c.width = Math.round(src.width * k);
+  c.height = Math.round(src.height * k);
+  const ctx = c.getContext('2d');
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(src, 0, 0, c.width, c.height);
+  return c;
+}
+
+/* How much of the image is flat colour. Crisp vector-like art sits near 1.0;
+   photos, screenshots and JPEG-compressed text sit well below it. The two need
+   opposite tracer settings, so this picks between them without asking. */
+function flatness(canvas) {
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const { width: w, height: h } = canvas;
+  const d = ctx.getImageData(0, 0, w, h).data;
+  const step = Math.max(2, Math.round(Math.max(w, h) / 600));
+  let uniform = 0, total = 0;
+  const same = (a, b) =>
+    Math.abs(d[a] - d[b]) < 10 && Math.abs(d[a + 1] - d[b + 1]) < 10 && Math.abs(d[a + 2] - d[b + 2]) < 10;
+  for (let y = 0; y < h - step; y += step) {
+    for (let x = 0; x < w - step; x += step) {
+      const i = (y * w + x) * 4;
+      if (same(i, (y * w + x + step) * 4) && same(i, ((y + step) * w + x) * 4)) uniform++;
+      total++;
+    }
+  }
+  return total ? uniform / total : 1;
+}
+
+/* The actual backdrop colour, read from the edges of the image. Used to spot
+   the traced background slab whatever colour it is — white, black or coloured. */
+function edgeColor(canvas) {
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const { width: w, height: h } = canvas;
+  const pts = [
+    [1, 1], [w - 2, 1], [1, h - 2], [w - 2, h - 2],
+    [w >> 1, 1], [w >> 1, h - 2], [1, h >> 1], [w - 2, h >> 1]
+  ];
+  let r = 0, g = 0, b = 0;
+  for (const [x, y] of pts) {
+    const d = ctx.getImageData(x, y, 1, 1).data;
+    r += d[0]; g += d[1]; b += d[2];
+  }
+  return [r / pts.length, g / pts.length, b / pts.length];
+}
+
 const canvasToBlob = (c, type = 'image/png') =>
   new Promise((res, rej) => c.toBlob((b) => (b ? res(b) : rej(new Error('encode failed'))), type));
 
@@ -87,6 +145,8 @@ function sanitize(rawSvg, widthInches) {
 
   const srcW = parseFloat(root.getAttribute('width'))  || S.canvas.width;
   const srcH = parseFloat(root.getAttribute('height')) || S.canvas.height;
+  // srcW/srcH come from the traced (possibly upscaled) canvas; the viewBox uses
+  // them directly, and the inch size is set from them, so scale stays correct.
 
   // Design Space chokes on these outright.
   for (const bad of ['text', 'image', 'clipPath', 'mask', 'pattern', 'style', 'filter', 'use'])
@@ -114,15 +174,20 @@ function sanitize(rawSvg, widthInches) {
   const probePaths = [...probe.querySelectorAll('path')];
   const boxes = probePaths.map((p) => { try { return p.getBBox(); } catch { return null; } });
 
-  const canvasArea = srcW * srcH;
   const pxPerIn = srcW / Math.max(0.25, widthInches);
   const minPx = MIN_FEATURE_IN * pxPerIn;
 
-  const lum = (hex) => {
+  const rgb = (hex) => {
     const m = /^#?([0-9a-f]{6})$/i.exec(hex || '');
-    if (!m) return 0;
+    if (!m) return null;
     const v = parseInt(m[1], 16);
-    return (0.2126 * ((v >> 16) & 255) + 0.7152 * ((v >> 8) & 255) + 0.0722 * (v & 255)) / 255;
+    return [(v >> 16) & 255, (v >> 8) & 255, v & 255];
+  };
+  const bg = edgeColor(S.canvas);
+  const nearBg = (hex) => {
+    const c = rgb(hex);
+    if (!c) return false;
+    return Math.hypot(c[0] - bg[0], c[1] - bg[1], c[2] - bg[2]) < 64;
   };
 
   let droppedBg = 0, droppedTiny = 0;
@@ -132,10 +197,10 @@ function sanitize(rawSvg, widthInches) {
     const box = boxes[i];
     const fill = p.getAttribute('fill');
 
-    // The traced background slab: near-white and covering nearly everything.
-    if (box && probePaths.length > 1 &&
-        lum(fill) > 0.93 &&
-        (box.width * box.height) / canvasArea > 0.88) {
+    // Anything in the backdrop colour is background — the big slab and the
+    // antialiasing fragments around the artwork alike. Dropping only the slab
+    // leaves confetti in a second layer.
+    if (probePaths.length > 1 && nearBg(fill)) {
       droppedBg++;
       return;
     }
@@ -312,12 +377,21 @@ async function trace() {
   el.workLabel.textContent = colors === 1 ? 'Tracing outline' : 'Separating colors';
   show('work');
 
-  const blob = await canvasToBlob(S.canvas);
+  const tc = traceCanvas(S.canvas);
+  const blob = await canvasToBlob(tc);
   const bytes = await blob.arrayBuffer();
 
+  // Flat art and noisy art want opposite settings. On flat art a big speckle
+  // filter removes the antialiasing rings between colour regions; on a noisy
+  // JPEG that same filter eats the thin strokes of letters.
+  const longest = Math.max(tc.width, tc.height);
+  const flat = flatness(S.canvas) >= 0.95;
+  const speckle = Math.max(4, Math.round(longest / (flat ? 110 : 280)));
+  const simplify = flat ? 0.9 : 0.6;
+
   const opts = colors === 1
-    ? { clustering: 'bw', adaptive: true, mode: 'spline', filterSpeckle: 6, simplify: 1.1, pathPrecision: 2 }
-    : { maxColors: colors, mode: 'spline', filterSpeckle: 6, simplify: 1.1, pathPrecision: 2, optimize: 2 };
+    ? { clustering: 'bw', adaptive: true, mode: 'spline', filterSpeckle: speckle, simplify, pathPrecision: 2 }
+    : { maxColors: colors, mode: 'spline', filterSpeckle: speckle, simplify, pathPrecision: 2, optimize: 2 };
 
   let raw;
   try {
@@ -343,7 +417,7 @@ async function trace() {
 /* ═══════════════════════ painting ════════════════════════ */
 
 function paintSvg(res) {
-  el.checker.classList.remove('on');
+  el.checker.classList.add('on');
   el.pngHost.hidden = true;
   el.svgHost.hidden = false;
   el.svgHost.classList.remove('draw');
@@ -369,7 +443,7 @@ function paintSvg(res) {
     `<b>${res.colors}</b> ${res.colors === 1 ? 'layer' : 'layers'}`,
     `<b>${fmtIn(res.inW)}&times;${fmtIn(res.inH)}</b> in`
   ];
-  if (res.droppedBg)   bits.push('background removed');
+  if (res.droppedBg)   bits.push(`background removed`);
   if (res.droppedTiny) bits.push(`<b>${res.droppedTiny}</b> slivers dropped`);
   if (res.overLimit)   bits.push(`<span class="warn">over Cricut's ${CRICUT_PATHS}-path limit &mdash; use fewer colors</span>`);
   el.meta.innerHTML = bits.join('<span class="sep">/</span>');

@@ -1,7 +1,7 @@
 {
   "name": "cutline",
   "productName": "Cutline",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Turn any image into a clean, Cricut-ready SVG \u2014 or a transparent PNG.",
   "main": "src/main.js",
   "scripts": {
